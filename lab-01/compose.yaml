@@ -1,0 +1,58 @@
+services:
+  app:
+    build: .
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    environment:
+      DATABASE_URL: postgresql://catshop:${POSTGRES_PASSWORD}@db:5432/catshop
+      PARTNER_URL: http://partner:8080
+    depends_on:
+      db:
+        # started is not enough: wait until Postgres accepts connections
+        condition: service_healthy
+      partner:
+        condition: service_healthy
+    # edge: the published port and the partner API; data: the database
+    networks: [edge, data]
+
+  db:
+    image: postgres:16.16-alpine
+    environment:
+      POSTGRES_USER: catshop
+      POSTGRES_DB: catshop
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init-db:/docker-entrypoint-initdb.d:ro
+    # no ports: only the app talks to the database, over the data network
+    networks: [data]
+    healthcheck:
+      # TCP on purpose: during first-time init Postgres runs a temporary server
+      # on the unix socket only, and a socket check would call that "ready"
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U catshop -d catshop"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+
+  # Stand-in for the partner catalog API, so /price works offline and can fail on demand.
+  partner:
+    image: wiremock/wiremock:3.6.0
+    volumes:
+      - ./partner/mappings:/home/wiremock/mappings:ro
+    networks: [edge]
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8080/__admin/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+networks:
+  edge: {}
+  data:
+    # no gateway: nothing on this network can reach outside it
+    internal: true
+
+volumes:
+  pgdata:

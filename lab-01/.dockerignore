@@ -1,0 +1,12 @@
+# secrets and local state never go to the builder
+.env
+.git
+.venv
+__pycache__/
+*.pyc
+data/
+
+# used by compose at run time, not part of the image
+init-db/
+partner/
+compose.yaml
