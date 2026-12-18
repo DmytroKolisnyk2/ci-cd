@@ -1,0 +1,73 @@
+# The AQA stage: pull the published image by digest, stand the given stack up
+# around it, drive it from outside with the suite, tear it down. Callers say
+# what to test; this file never knows an image of its own.
+name: qa
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: the image to test, by digest (ghcr.io/...@sha256:...)
+        type: string
+        required: true
+      lab:
+        description: the folder that holds qa/ and the requirement files
+        type: string
+        required: true
+
+jobs:
+  qa:
+    name: qa (${{ matrix.profile }})
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      # one profile failing should not hide what the other one says
+      fail-fast: false
+      matrix:
+        # none: no partner, /price must answer 502; partner: the stub answers 200
+        profile: [none, partner]
+    env:
+      QA_IMAGE: ${{ inputs.image }}
+      QA_PROFILE: ${{ matrix.profile }}
+      QA_BASE_URL: http://localhost:8080
+      QA_DIR: ${{ inputs.lab }}/qa
+      COMPOSE_FILE: ${{ inputs.lab }}/qa/compose.qa.yaml
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Refuse anything that is not a digest
+        run: |
+          case "$QA_IMAGE" in
+            *@sha256:*) echo "testing $QA_IMAGE" ;;
+            *) echo "::error::QA tests a digest, got '$QA_IMAGE'"; exit 1 ;;
+          esac
+
+      - name: Pull the published image
+        run: docker pull "$QA_IMAGE"
+
+      - name: Stand the stack up
+        run: docker compose --profile "$QA_PROFILE" up -d --wait --wait-timeout 120
+
+      - uses: ./.github/actions/python-deps
+        with:
+          directory: ${{ inputs.lab }}
+          requirements: requirements-dev.txt
+
+      - name: Run the suite
+        run: python -m pytest "$QA_DIR" -q --junitxml="qa-${QA_PROFILE}.xml"
+
+      - name: Show the stack's logs
+        if: failure()
+        run: docker compose --profile "$QA_PROFILE" logs --no-color
+
+      - name: Tear the stack down
+        if: always()
+        run: docker compose --profile "$QA_PROFILE" down -v
+
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: qa-report-${{ matrix.profile }}
+          path: qa-${{ matrix.profile }}.xml
