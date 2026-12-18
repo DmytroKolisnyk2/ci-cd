@@ -35,11 +35,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The key changes when any requirement file of this context changes, or
+      # the OS or Python does. After such a change the prefix still restores the
+      # newest older cache, so pip only downloads what is new.
       - name: Restore the pip download cache
         uses: actions/cache@v6
         with:
           path: ~/.cache/pip
-          key: pip-${{ hashFiles('lab-03/requirements.txt') }}
+          key: pip-${{ runner.os }}-py${{ inputs.python-version }}-${{ hashFiles(format('{0}/requirements*.txt', inputs.context)) }}
+          restore-keys: |
+            pip-${{ runner.os }}-py${{ inputs.python-version }}-
 
       - uses: ./.github/actions/python-deps
         with:
