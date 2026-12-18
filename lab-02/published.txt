@@ -1,0 +1,1 @@
+ghcr.io/dmytrokolisnyk2/catshop-lab-02@sha256:77ff0c46194c3204c65b8b8ae8a96f87477b09a45f3becddbaa76e8fccc2217c
