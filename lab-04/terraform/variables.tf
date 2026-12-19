@@ -34,7 +34,7 @@ variable "name" {
 variable "replicas" {
   type        = number
   description = "How many web copies sit behind the proxy."
-  default     = 3
+  default     = 2
 
   validation {
     condition     = var.replicas >= 2
