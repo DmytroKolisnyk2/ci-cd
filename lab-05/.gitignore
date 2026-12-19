@@ -1,0 +1,7 @@
+# State holds every generated or passed-in password in plaintext.
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan
+*.tfplan
+.env
