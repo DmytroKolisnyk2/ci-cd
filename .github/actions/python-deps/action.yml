@@ -1,0 +1,33 @@
+name: python deps
+description: >-
+  Set up Python and install requirement files. A composite action is a list of
+  steps that runs inside the calling job, on its runner, so what it installs is
+  there for the job's next step.
+
+inputs:
+  python-version:
+    description: the Python to set up
+    default: "3.12"
+  directory:
+    description: the folder that holds the requirement files
+    required: true
+  requirements:
+    description: requirement files to install, space-separated, relative to directory
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install the requirements
+      shell: bash
+      working-directory: ${{ inputs.directory }}
+      env:
+        REQUIREMENTS: ${{ inputs.requirements }}
+      run: |
+        args=()
+        for f in $REQUIREMENTS; do args+=(-r "$f"); done
+        python -m pip install "${args[@]}"
