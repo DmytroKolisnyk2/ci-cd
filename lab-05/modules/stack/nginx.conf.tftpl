@@ -1,0 +1,23 @@
+# One environment's proxy. The pool is generated from the app resource's names.
+resolver 127.0.0.11 valid=5s ipv6=off;
+
+upstream app {
+    zone app 64k;
+%{ for name in backends ~}
+    server ${name}:${port} resolve max_fails=1 fail_timeout=10s;
+%{ endfor ~}
+}
+
+server {
+    listen 80;
+
+    location / {
+        proxy_pass http://app;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_next_upstream error timeout http_502 http_503 http_504;
+        proxy_next_upstream_tries 2;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 10s;
+    }
+}
