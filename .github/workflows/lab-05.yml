@@ -1,0 +1,320 @@
+# Lab 5: one image, built once, promoted by digest through two environments.
+#
+#   build ──> resolve (one digest) ──> edge ──> integration ──> prod
+#
+# A pull request builds without pushing and plans edge and integration; it
+# applies nothing, and the prod job does not run at all (prod's protection rule
+# would stop even a plan and wait for a human). A push to main applies.
+name: lab 5
+
+on:
+  push:
+    branches: [main]
+    paths: ["lab-05/**", ".github/workflows/lab-05.yml"]
+  pull_request:
+    paths: ["lab-05/**", ".github/workflows/lab-05.yml"]
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: "deploy this image instead of building (ghcr.io/...@sha256:...); empty = build from this commit"
+        type: string
+        default: ""
+      clear_space:
+        description: "remove every container in my space before the edge applies (once, to take the port back from lab 4)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Two runs on one ref would fight over the port and three state locks. Queue,
+# never cancel: a cancelled apply leaves a state describing a half-built world.
+concurrency:
+  group: lab-05-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+  # the docker provider opens one ssh session per call; the space caps processes
+  TF_CLI_ARGS_plan: "-parallelism=4"
+  TF_CLI_ARGS_apply: "-parallelism=4"
+
+jobs:
+  # ── the only place an image is built ──────────────────────────────────────
+  build:
+    name: build and push
+    if: github.event_name != 'workflow_dispatch' || inputs.digest == ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      repo: ${{ steps.name.outputs.repo }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: name
+        name: name the image
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "repo=ghcr.io/$owner/catshop-lab-05" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: lab-05/app
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.name.outputs.repo }}:${{ steps.name.outputs.tag }}
+          build-args: GIT_SHA=${{ github.sha }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=catshop-lab-05
+          cache-to: type=gha,scope=catshop-lab-05,mode=max
+
+  # ── one digest, decided once, handed to every deploy job ──────────────────
+  resolve:
+    name: resolve the digest
+    needs: build
+    if: always() && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      image: ${{ steps.pick.outputs.image }}
+    steps:
+      - id: pick
+        name: the image every environment will run
+        env:
+          GIVEN: ${{ inputs.digest }}
+          REPO: ${{ needs.build.outputs.repo }}
+          BUILT: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # This line is where the digest is decided: either the one handed in
+          # by hand (a rollback), or the one the build step reported.
+          image="${GIVEN:-$REPO@$BUILT}"
+          if ! grep -qE '@sha256:[0-9a-f]{64}$' <<<"$image"; then
+            echo "::error::'$image' is not pinned by digest"
+            exit 1
+          fi
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "image: \`$image\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # On a pull request nothing was pushed, so there is nothing to ask the
+      # registry about; the plan only needs the reference.
+      - name: the registry has exactly these bytes
+        if: github.event_name != 'pull_request'
+        run: docker buildx imagetools inspect "${{ steps.pick.outputs.image }}"
+
+  # ── the front door: the one published port, its own state ─────────────────
+  edge:
+    name: edge
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: lab-05/edge
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - id: cert
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-cert@v1
+        with: { signer: "https://grizik.tech" }
+
+      - id: state
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-state@v1
+        with:
+          login: ${{ steps.cert.outputs.login }}
+          state_name: lab-05-edge
+
+      - name: clear the space, because I asked
+        if: inputs.clear_space
+        run: |
+          ids=$(docker ps -aq)
+          [ -n "$ids" ] && docker rm -f $ids || true
+          docker ps -a
+
+      - name: terraform init
+        run: |
+          terraform init -no-color -reconfigure \
+            -backend-config="address=${{ steps.state.outputs.address }}" \
+            -backend-config="lock_address=${{ steps.state.outputs.lock_address }}" \
+            -backend-config="unlock_address=${{ steps.state.outputs.lock_address }}"
+
+      - name: terraform plan
+        run: terraform plan -no-color -out tfplan
+
+      - name: terraform apply
+        if: github.event_name != 'pull_request'
+        run: terraform apply -no-color tfplan
+
+      - name: the front door answers
+        if: github.event_name != 'pull_request'
+        run: |
+          base="${TF_VAR_public_url%/}"
+          for _ in $(seq 1 30); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' "$base/health")" = 200 ] && break
+            sleep 2
+          done
+          echo "/health:      $(curl -s -o /dev/null -w '%{http_code}' "$base/health")"
+          echo "/prod/health: $(curl -s -o /dev/null -w '%{http_code}' "$base/prod/health")"
+
+  # ── integration: no gate, and the plan a pull request shows ───────────────
+  integration:
+    name: integration
+    needs: [resolve, edge]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      name: integration
+      url: ${{ steps.probe.outputs.url }}
+    env:
+      TF_VAR_image: ${{ needs.resolve.outputs.image }}
+      TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+      TF_VAR_app_secret: ${{ secrets.APP_SECRET }}
+      TF_VAR_cat_greeting: ${{ vars.CAT_GREETING }}
+    defaults:
+      run:
+        working-directory: lab-05/envs/integration
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - id: cert
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-cert@v1
+        with: { signer: "https://grizik.tech" }
+
+      - id: state
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-state@v1
+        with:
+          login: ${{ steps.cert.outputs.login }}
+          state_name: lab-05-integration
+
+      - name: terraform init
+        run: |
+          terraform init -no-color -reconfigure \
+            -backend-config="address=${{ steps.state.outputs.address }}" \
+            -backend-config="lock_address=${{ steps.state.outputs.lock_address }}" \
+            -backend-config="unlock_address=${{ steps.state.outputs.lock_address }}"
+
+      - name: terraform plan
+        run: terraform plan -no-color -out tfplan
+
+      - name: terraform apply
+        if: github.event_name != 'pull_request'
+        run: terraform apply -no-color tfplan
+
+      - id: probe
+        name: integration answers, with the digest it was given
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          url="${TF_VAR_public_url%/}/integration"
+          for _ in $(seq 1 45); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' "$url/ready")" = 200 ] && break
+            sleep 2
+          done
+          curl -sSf "$url/ready"; echo
+          running=$(curl -sSf "$url/version" | jq -r .digest)
+          echo "running: $running"
+          [ "$running" = "$TF_VAR_image" ] || { echo "::error::integration runs $running, not $TF_VAR_image"; exit 1; }
+          echo "url=$url/" >> "$GITHUB_OUTPUT"
+
+  # ── prod: only from main, only after integration answered, behind a human ─
+  prod:
+    name: prod
+    needs: [resolve, integration]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      name: prod
+      url: ${{ steps.probe.outputs.url }}
+    env:
+      TF_VAR_image: ${{ needs.resolve.outputs.image }}
+      TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+      TF_VAR_app_secret: ${{ secrets.APP_SECRET }}
+      TF_VAR_cat_greeting: ${{ vars.CAT_GREETING }}
+    defaults:
+      run:
+        working-directory: lab-05/envs/prod
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - id: cert
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-cert@v1
+        with: { signer: "https://grizik.tech" }
+
+      - id: state
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-state@v1
+        with:
+          login: ${{ steps.cert.outputs.login }}
+          state_name: lab-05-prod
+
+      - name: terraform init
+        run: |
+          terraform init -no-color -reconfigure \
+            -backend-config="address=${{ steps.state.outputs.address }}" \
+            -backend-config="lock_address=${{ steps.state.outputs.lock_address }}" \
+            -backend-config="unlock_address=${{ steps.state.outputs.lock_address }}"
+
+      - name: terraform plan
+        run: terraform plan -no-color -out tfplan
+
+      - name: terraform apply
+        run: terraform apply -no-color tfplan
+
+      - id: probe
+        name: prod answers, with the same digest
+        run: |
+          set -euo pipefail
+          url="${TF_VAR_public_url%/}/prod"
+          for _ in $(seq 1 45); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' "$url/ready")" = 200 ] && break
+            sleep 2
+          done
+          curl -sSf "$url/ready"; echo
+          running=$(curl -sSf "$url/version" | jq -r .digest)
+          echo "running: $running"
+          [ "$running" = "$TF_VAR_image" ] || { echo "::error::prod runs $running, not $TF_VAR_image"; exit 1; }
+          echo "url=$url/" >> "$GITHUB_OUTPUT"
