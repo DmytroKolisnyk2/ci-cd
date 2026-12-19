@@ -12,6 +12,22 @@ server {
         return 200 "ok\n";
     }
 
+    # The platform scrapes /<env>/metrics/<copy> over loopback, straight to this
+    # port. Anything from the internet came through Caddy, which always sets
+    # X-Forwarded-For; the scraper's direct fetch never has one. A header that
+    # can only be absent cannot be forged from outside, so its presence is the
+    # refusal. Written first: a regex location beats the prefix routes below.
+%{ for env in envs ~}
+    location ~ ^/${env}/metrics(/|$) {
+        if ($http_x_forwarded_for) {
+            return 404;
+        }
+        set $upstream http://${env}-proxy:80;
+        rewrite ^/${env}/(.*)$ /$1 break;
+        proxy_pass $upstream;
+    }
+
+%{ endfor ~}
 %{ for env in envs ~}
     location /${env}/ {
         set $upstream http://${env}-proxy:80;
