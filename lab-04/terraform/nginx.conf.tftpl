@@ -1,0 +1,38 @@
+# Rendered by templatefile() in main.tf. The server lines come from the web
+# resource's names, so changing var.replicas changes this list by itself.
+
+# Docker's own DNS. With `resolve` below, nginx keeps looking the names up
+# instead of resolving them once at start: a web copy that Terraform recreates
+# comes back with a new address, and the proxy follows it without a restart.
+resolver 127.0.0.11 valid=5s ipv6=off;
+
+upstream web {
+    zone web 64k;
+%{ for name in backends ~}
+    server ${name}:${port} resolve max_fails=1 fail_timeout=10s;
+%{ endfor ~}
+}
+
+server {
+    listen 80;
+
+    # Which copy answered, for anyone looking at the headers.
+    add_header X-Served-By $upstream_addr always;
+
+    location / {
+        proxy_pass http://web;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+        # A copy that is down is an error, so try the next one inside the same
+        # request instead of handing the caller a 502.
+        proxy_next_upstream error timeout http_502 http_503 http_504;
+        proxy_next_upstream_tries 2;
+
+        # The retry above only helps if it happens before the caller gives up.
+        # The default connect timeout is 60s; a stopped container's address may
+        # just stop answering rather than refuse.
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 5s;
+    }
+}
