@@ -52,6 +52,7 @@ jobs:
     outputs:
       repo: ${{ steps.name.outputs.repo }}
       digest: ${{ steps.build.outputs.digest }}
+      imageid: ${{ steps.build.outputs.imageid }}
     steps:
       - uses: actions/checkout@v7
 
@@ -76,6 +77,8 @@ jobs:
         with:
           context: lab-05/app
           push: ${{ github.event_name != 'pull_request' }}
+          # on a pull request nothing is pushed; load it so there is an id
+          load: ${{ github.event_name == 'pull_request' }}
           tags: ${{ steps.name.outputs.repo }}:${{ steps.name.outputs.tag }}
           build-args: GIT_SHA=${{ github.sha }}
           labels: org.opencontainers.image.revision=${{ github.sha }}
@@ -100,8 +103,15 @@ jobs:
           GIVEN: ${{ inputs.digest }}
           REPO: ${{ needs.build.outputs.repo }}
           BUILT: ${{ needs.build.outputs.digest }}
+          IMAGEID: ${{ needs.build.outputs.imageid }}
         run: |
           set -euo pipefail
+          # A pull request pushes nothing, so there is no registry digest. The
+          # plan only needs a well-formed reference, and the local image id is
+          # one; nothing is applied from a pull request.
+          if [ -z "$BUILT" ] && [ "${{ github.event_name }}" = pull_request ]; then
+            BUILT="$IMAGEID"
+          fi
           # This line is where the digest is decided: either the one handed in
           # by hand (a rollback), or the one the build step reported.
           image="${GIVEN:-$REPO@$BUILT}"
