@@ -11,6 +11,21 @@ upstream app {
 server {
     listen 80;
 
+    # One metrics route per copy, from the same list as the upstream. Each copy
+    # counts in its own memory, so a scrape through the pool would read copy 0,
+    # then copy 1, and the counter would look like it restarts every scrape.
+%{ for i, name in backends ~}
+    location = /metrics/${i} {
+        set $copy http://${name}:${port}/metrics;
+        proxy_pass $copy;
+    }
+%{ endfor ~}
+
+    # The load-balanced /metrics is exactly the wrong answer, so there is none.
+    location = /metrics {
+        return 404;
+    }
+
     location / {
         proxy_pass http://app;
         proxy_set_header Host $host;
