@@ -52,6 +52,9 @@ resource "docker_container" "db" {
   image   = docker_image.postgres.image_id
   restart = "unless-stopped"
 
+  log_driver = local.log_driver
+  log_opts   = local.log_opts
+
   env = [
     "POSTGRES_DB=catshop",
     "POSTGRES_USER=catshop",
@@ -78,6 +81,9 @@ resource "docker_container" "web" {
   image    = docker_image.nginx.image_id
   restart  = "unless-stopped"
 
+  log_driver = local.log_driver
+  log_opts   = local.log_opts
+
   # Answers /health and /whoami by itself; there is no application yet.
   upload {
     file    = "/etc/nginx/conf.d/default.conf"
@@ -98,6 +104,9 @@ resource "docker_container" "proxy" {
   image   = docker_image.nginx.image_id
   restart = "unless-stopped"
 
+  log_driver = local.log_driver
+  log_opts   = local.log_opts
+
   upload {
     file    = "/etc/nginx/conf.d/default.conf"
     content = local.proxy_conf
@@ -115,6 +124,16 @@ resource "docker_container" "proxy" {
 }
 
 locals {
+  # Said out loud on every container. Left out, the engine fills in its own
+  # daemon-wide default, the provider reads that back as a difference, and
+  # log_opts forces replacement: every plan would rebuild every container.
+  # Bounded, too: the whole space has 2 GB of disk.
+  log_driver = "json-file"
+  log_opts = {
+    "max-size" = "10m"
+    "max-file" = "3"
+  }
+
   proxy_conf = templatefile("${path.module}/nginx.conf.tftpl", {
     backends = docker_container.web[*].name
     port     = 80
