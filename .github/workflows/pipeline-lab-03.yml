@@ -1,0 +1,68 @@
+# Lab 3's pipeline. It only wires things together: the steps live in the two
+# reusable workflows and the composite action, so nothing here is a copy.
+name: lab 3 pipeline
+
+on:
+  push:
+    paths:
+      - "lab-03/**"
+      - ".github/workflows/pipeline-lab-03.yml"
+      - ".github/workflows/_build-and-test.yml"
+      - ".github/workflows/_qa.yml"
+      - ".github/actions/python-deps/**"
+  pull_request:
+    paths:
+      - "lab-03/**"
+      - ".github/workflows/pipeline-lab-03.yml"
+      - ".github/workflows/_build-and-test.yml"
+      - ".github/workflows/_qa.yml"
+      - ".github/actions/python-deps/**"
+
+# One run per branch at a time. On a feature branch the newer push makes the
+# older run pointless, so it is cancelled; on main nothing is cancelled, it waits.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/_build-and-test.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      context: lab-03
+      image-name: catshop-lab-03
+      python-version: "3.12"
+      push: ${{ github.event_name == 'push' }}
+
+  qa:
+    needs: build
+    # nothing was pushed on a pull request, so there is no digest to test
+    if: needs.build.outputs.image != ''
+    uses: ./.github/workflows/_qa.yml
+    with:
+      image: ${{ needs.build.outputs.image }}
+      lab: lab-03
+
+  promote:
+    name: record the digest
+    # reachable only through QA: a red suite never gets a published.txt line
+    needs: [build, qa]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Write published.txt
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+        run: |
+          echo "$IMAGE" > published.txt
+          echo "published.txt: $IMAGE"
+          printf '### published.txt\n\n`%s`\n\nPassed the unit suite, the smoke test and QA in both profiles.\n' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: published
+          path: published.txt

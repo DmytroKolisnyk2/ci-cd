@@ -1,0 +1,115 @@
+# The one definition of "test it, build it, publish it". Callers pass in what
+# differs and get back the image reference by digest.
+name: build and test
+
+on:
+  workflow_call:
+    inputs:
+      context:
+        description: the folder with the Dockerfile, the tests and the requirements
+        type: string
+        required: true
+      image-name:
+        description: the package name under ghcr.io/<owner>/
+        type: string
+        required: true
+      python-version:
+        description: the Python the unit suite runs on
+        type: string
+        default: "3.12"
+      push:
+        description: push the image to GHCR; pull requests build and smoke-test only
+        type: boolean
+        default: false
+    outputs:
+      image:
+        description: the pushed image by digest (ghcr.io/...@sha256:...), empty when nothing was pushed
+        value: ${{ jobs.build.outputs.image }}
+
+jobs:
+  test:
+    name: unit tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      # The key changes when any requirement file of this context changes, or
+      # the OS or Python does. After such a change the prefix still restores the
+      # newest older cache, so pip only downloads what is new.
+      - name: Restore the pip download cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-py${{ inputs.python-version }}-${{ hashFiles(format('{0}/requirements*.txt', inputs.context)) }}
+          restore-keys: |
+            pip-${{ runner.os }}-py${{ inputs.python-version }}-
+
+      - uses: ./.github/actions/python-deps
+        with:
+          python-version: ${{ inputs.python-version }}
+          directory: ${{ inputs.context }}
+          requirements: requirements.txt requirements-dev.txt
+
+      - name: Run the unit suite
+        working-directory: ${{ inputs.context }}
+        run: python -m pytest tests -q
+
+  build:
+    name: build and push
+    # a red suite never reaches this job, so it cannot publish
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Name the image
+        env:
+          NAME: ${{ inputs.image-name }}
+        run: |
+          # GHCR wants lowercase; the tag names one commit, never "latest"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$NAME" >> "$GITHUB_ENV"
+          echo "TAG=sha-${GITHUB_SHA::12}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ inputs.context }}
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}:${{ env.TAG }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          # one scope per image, so two pipelines do not evict each other's layers
+          cache-from: type=gha,scope=${{ inputs.image-name }}
+          cache-to: type=gha,scope=${{ inputs.image-name }},mode=max
+
+      - name: Smoke-test the image that will be pushed
+        run: |
+          docker run -d --name smoke -p 8080:8080 "$IMAGE:$TAG"
+          curl -fsS --retry 10 --retry-delay 1 --retry-all-errors http://localhost:8080/health
+          curl -fsS http://localhost:8080/visits
+
+      - name: Log in to GHCR
+        if: inputs.push
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push, and hand back the digest
+        id: push
+        if: inputs.push
+        run: |
+          docker push "$IMAGE:$TAG"
+          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$TAG")
+          echo "pushed: $ref"
+          echo "image=$ref" >> "$GITHUB_OUTPUT"
