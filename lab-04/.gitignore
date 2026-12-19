@@ -6,3 +6,7 @@
 *.tfstate.*
 .terraform.lock.hcl.bak
 crash.log
+# Saved plans and pulled state carry the same attributes as the state itself.
+tfplan
+*.tfplan
+state.json
