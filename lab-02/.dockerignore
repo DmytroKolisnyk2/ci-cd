@@ -1,0 +1,14 @@
+# secrets and local state never go to the builder
+.env
+.git
+.venv
+__pycache__/
+*.pyc
+data/
+
+# tests, notes and fixtures are not part of the image
+tests/
+requirements-dev.txt
+partner/
+published.txt
+CACHE.md
