@@ -36,6 +36,11 @@ on:
         description: "clear my space first (only if you deployed lab 4 before 9 Dec)"
         type: boolean
         default: false
+      experiment:
+        description: "after the apply: drift = stop one web copy behind Terraform's back; state = list what the state holds, names only"
+        type: choice
+        options: [none, drift, state]
+        default: none
 
 permissions:
   contents: read
@@ -84,3 +89,135 @@ jobs:
         with:
           section: config
           path: lab-04
+
+  # Mine, not the course's: the two bonus experiments, run by hand after an
+  # apply. The course's own drift step picks "a container that publishes no
+  # port", and docker ps lists an unpublished nginx copy as 80/tcp, so it would
+  # find none of mine; this one stops web[0] by the name Terraform gave it.
+  # Same two credentials as the deploy job, minted here, because an OIDC token
+  # only exists inside the job that asks for it.
+  experiment:
+    name: "experiment · ${{ inputs.experiment }}"
+    needs: deploy
+    if: github.event_name == 'workflow_dispatch' && inputs.experiment != 'none' && inputs.mode == 'apply'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: lab-04/terraform
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      # the provider opens one ssh session per call; the course caps processes
+      TF_CLI_ARGS_plan: "-parallelism=4"
+      TF_CLI_ARGS_apply: "-parallelism=4"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.9.8"      # the version the deploy job runs
+          terraform_wrapper: false        # keep plan's real exit code
+
+      - id: cert
+        name: prove who this run is, and get a one-hour certificate
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-cert@v1
+        with:
+          signer: https://grizik.tech
+
+      - id: state
+        name: mint the state token and check the address
+        uses: kse-ci-cd-basics-course/catshop-grader/catshop-state@v1
+        with:
+          login: ${{ steps.cert.outputs.login }}
+          state_name: lab-04
+
+      - name: terraform init
+        env:
+          ADDR: ${{ steps.state.outputs.address }}
+          LOCK: ${{ steps.state.outputs.lock_address }}
+        run: |
+          terraform init -no-color -reconfigure \
+            -backend-config="address=$ADDR" \
+            -backend-config="lock_address=$LOCK" \
+            -backend-config="unlock_address=$LOCK"
+          echo "URL=$(terraform output -raw url)" >> "$GITHUB_ENV"
+          echo "VICTIM=$(terraform output -json backends | jq -r '.[0]')" >> "$GITHUB_ENV"
+
+      # ── drift ───────────────────────────────────────────────────────────
+      - name: "drift · before: who answers"
+        if: inputs.experiment == 'drift'
+        run: |
+          for _ in $(seq 1 8); do curl -sS -H 'Connection: close' "$URL/whoami"; done | sort | uniq -c
+          docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+
+      - name: "drift · stop one web copy behind Terraform's back"
+        if: inputs.experiment == 'drift'
+        run: |
+          docker stop "$VICTIM"
+          docker ps -a --format 'table {{.Names}}\t{{.Status}}'
+
+      - name: "drift · what a caller sees with one copy down"
+        if: inputs.experiment == 'drift'
+        run: |
+          good=0
+          for i in $(seq 1 20); do
+            line=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' -H 'Connection: close' "$URL/health" || echo 000)
+            echo "/health #$i: $line"
+            [ "${line%% *}" = 200 ] && good=$((good+1))
+          done
+          echo "$good of 20 answered 200"
+          for _ in $(seq 1 8); do curl -sS -H 'Connection: close' "$URL/whoami"; done | sort | uniq -c
+
+      - name: "drift · what plan says"
+        if: inputs.experiment == 'drift'
+        run: |
+          set +e
+          terraform plan -no-color -detailed-exitcode -out drift.tfplan
+          rc=$?
+          set -e
+          echo "plan exit code: $rc"
+          # addresses and actions only; the plan JSON also holds every value
+          terraform show -json drift.tfplan \
+            | jq -r '.resource_changes[] | select(.change.actions != ["no-op"]) | "\(.address): \(.change.actions | join(","))"'
+          echo "the engine after plan:"
+          docker ps -a --format 'table {{.Names}}\t{{.Status}}'
+          [ "$rc" = 2 ]
+
+      - name: "drift · put it back with terraform"
+        if: inputs.experiment == 'drift'
+        run: |
+          terraform apply -no-color drift.tfplan
+          for _ in $(seq 1 30); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' "$URL/health")" = 200 ] && break
+            sleep 2
+          done
+          sleep 6   # the proxy re-resolves names every 5s
+          for _ in $(seq 1 8); do curl -sS -H 'Connection: close' "$URL/whoami"; done | sort | uniq -c
+          set +e
+          terraform plan -no-color -detailed-exitcode > /dev/null
+          rc=$?
+          set -e
+          echo "plan after the repair: exit $rc"
+          [ "$rc" = 0 ]
+
+      # ── the state is a secret ───────────────────────────────────────────
+      - name: "state · what it holds, key names only"
+        if: inputs.experiment == 'state'
+        run: |
+          umask 077
+          terraform state pull > state.json
+          echo "resources:"
+          jq -r '.resources[] | "  \(.type).\(.name) x\(.instances | length)"' state.json
+          echo "attribute names, all resources together:"
+          jq -c '[.resources[].instances[].attributes | keys] | flatten | unique' state.json
+          pw=$(jq -r '.resources[] | select(.type == "random_password") | .instances[0].attributes.result' state.json)
+          echo "::add-mask::$pw"
+          echo "where the database password appears, as paths (values not printed):"
+          jq -r --arg pw "$pw" 'paths(strings | contains($pw)) | map(tostring) | join(".")' state.json
+          echo "what the state itself marks sensitive:"
+          jq -c '.resources[] | {r: "\(.type).\(.name)", sensitive: [.instances[].sensitive_attributes[]?]}' state.json
+
+      - name: remove what this job pulled
+        if: always()
+        run: rm -f state.json drift.tfplan
