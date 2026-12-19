@@ -37,9 +37,9 @@ on:
         type: boolean
         default: false
       experiment:
-        description: "after the apply: drift = stop one web copy behind Terraform's back; state = list what the state holds, names only"
+        description: "after the apply: drift = stop one web copy behind Terraform's back; state = list what the state holds, names only; destroy = take the whole stack down"
         type: choice
-        options: [none, drift, state]
+        options: [none, drift, state, destroy]
         default: none
 
 permissions:
@@ -78,6 +78,9 @@ jobs:
       # you start the run yourself and want to say which.
       mode: ${{ inputs.mode || 'auto' }}
       reset: ${{ inputs.reset || false }}
+      # The course workflow's own destroy step, at the end of the same job.
+      # Lab 5 needs the one port this stack publishes.
+      destroy: ${{ inputs.experiment == 'destroy' }}
 
   config:
     name: "section · config"
@@ -99,7 +102,7 @@ jobs:
   experiment:
     name: "experiment · ${{ inputs.experiment }}"
     needs: deploy
-    if: github.event_name == 'workflow_dispatch' && inputs.experiment != 'none' && inputs.mode == 'apply'
+    if: github.event_name == 'workflow_dispatch' && contains(fromJSON('["drift","state"]'), inputs.experiment) && inputs.mode == 'apply'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     defaults:
